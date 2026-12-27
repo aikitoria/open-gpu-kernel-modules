@@ -45,6 +45,109 @@ separate console mapping.
 5. For mixed-generation P2P, back up and patch the system `libcuda` as described below.
 6. Reboot the server.
 
+## VMware ESXi 8.0+ VMDirectPath I/O (2 to N GPUs)
+
+Stock NVIDIA Linux drivers report **`CNS` (Chipset Not Supported)** for consumer RTX GPUs passed through to a Linux VM on VMware ESXi because:
+1. ESXi exposes a virtual `Intel 440BX` host bridge (`00:00.0`) with passed-through GPUs on separate virtual root ports, and
+2. Consumer GeForce GPUs do not set the datacenter GSP passthrough approval bit that bypasses the legacy chipset check.
+
+Because this patched driver enables **Static BAR1 P2P** on RTX 30/40/50 GPUs and checks host CPU P2P capability (`AMD Ryzen / EPYC` or `Intel Xeon Sapphire Rapids+`) independently of the virtual `440BX` bridge, **ESXi's built-in VMDirectPath P2P IOMMU mapping works natively with zero ESXi VIB required** for any **`2..N`** GPUs (up to the driver's multi-GPU limit).
+
+### 1. Host BIOS Prerequisites
+- **Above 4G Decoding:** Enabled
+- **Resizable BAR (ReBAR):** Enabled
+- **IOMMU (AMD-Vi / Intel VT-d):** Enabled
+
+### 2. ESXi Host Configuration (One-Time)
+Enable PCIe ATS support in the ESXi VMkernel and reboot the ESXi host:
+```bash
+esxcli system settings kernel set -s atsSupport -v TRUE
+```
+
+### 3. VM `.vmx` Configuration (Generalized for `2..N` GPUs)
+Pass through all `N` GPUs (plus their companion HD Audio functions) via VMDirectPath I/O, use UEFI (`firmware = "efi"`), reserve 100% of VM RAM, and add the following advanced parameters to the VM's `.vmx` file:
+
+```ini
+pciPassthru.use64bitMMIO = "TRUE"
+pciPassthru.64bitMMIOSizeGB = "<SIZE_GB>"
+pciPassthru.allowP2P = "TRUE"
+pciPassthru.relaxACSforP2P = "TRUE"
+```
+Also set `pciPassthru<k>.pci.allCaps = "TRUE"` for every passed-through GPU/audio function `k = 0 .. (2*N - 1)`.
+
+**Sizing `pciPassthru.64bitMMIOSizeGB` for `N` GPUs:**
+Use `next_power_of_2(2 × N × BAR1_GiB_per_GPU)` (rounding up if you have mixed BAR1 sizes or additional large-BAR passthrough devices):
+
+| GPUs (`N`) | 24–32 GB GPUs (`32 GiB` BAR1 each) | 48 GB GPUs (`64 GiB` BAR1 each) |
+|---:|---:|---:|
+| `2` | `128` | `256` |
+| `3`–`4` | `256` | `512` |
+| `5`–`8` | `512` | `1024` |
+
+### 4. Linux Guest VM Setup
+ESXi manages the physical IOMMU on the host via `atsSupport` and `.vmx` above — no ESXi VIB is needed. Inside the Linux guest VM, install the matching NVIDIA driver version and replace its open kernel modules using **Option A** or **Option B**:
+
+#### Option A — Standard NVIDIA `.run` installer (non-DKMS)
+1. Install the matching NVIDIA driver `.run` package (e.g. `620.85.02`) with open kernel modules.
+2. Clone the matching `-p2p` branch and run `./install.sh`:
+   ```bash
+   VER=620.85.02   # match your installed NVIDIA driver version (e.g. 620.85.02 or 615.71.09)
+   git clone -b "${VER}-p2p" --depth 1 https://github.com/aikitoria/open-gpu-kernel-modules.git
+   cd open-gpu-kernel-modules
+   ./install.sh
+   sudo reboot
+   ```
+
+#### Option B — Ubuntu / Debian `apt` DKMS (`nvidia-dkms-*-open`)
+On Ubuntu/Debian, `depmod` prioritizes `/lib/modules/$(uname -r)/updates/dkms/*.ko.zst` and boots the stock module from `initrd.img`, so running `./install.sh` alone can revert to the stock `CNS` driver on reboot. Instead, build the patched objects and install through DKMS:
+
+```bash
+VER=620.85.02   # match your installed nvidia-dkms-*-open version (e.g. 620.85.02 or 615.71.09)
+git clone -b "${VER}-p2p" --depth 1 https://github.com/aikitoria/open-gpu-kernel-modules.git
+cd open-gpu-kernel-modules
+
+# 1. Build only the OS-agnostic patched RM/modeset objects
+make -j"$(nproc)"   kernel-open/nvidia/nv-kernel.o_binary   kernel-open/nvidia-modeset/nv-modeset-kernel.o_binary
+
+# 2. Back up stock DKMS sources, then overlay kernel-open/ (keeping distro dkms.conf & patches/)
+sudo mkdir -p /var/backups
+sudo cp -a "/usr/src/nvidia-${VER}" "/var/backups/nvidia-${VER}.stock.bak"
+sudo rsync -aL --exclude='dkms.conf' --exclude='patches/' --exclude='.gitignore'   kernel-open/ "/usr/src/nvidia-${VER}/"
+
+# 3. Rebuild via DKMS (applies distro patches + MOK signing automatically) and update initramfs
+sudo dkms remove -m nvidia -v "${VER}" -k "$(uname -r)" || true
+sudo rm -rf "/var/lib/dkms/nvidia/${VER}/build"
+sudo dkms build   -m nvidia -v "${VER}" -k "$(uname -r)"
+sudo dkms install -m nvidia -v "${VER}" -k "$(uname -r)" --force
+sudo update-initramfs -u -k "$(uname -r)"
+
+# 4. Prevent apt upgrades from overwriting /usr/src/nvidia-${VER} (use -server-open if applicable)
+sudo apt-mark hold "nvidia-dkms-${VER%%.*}-open" "nvidia-kernel-source-${VER%%.*}-open"
+sudo reboot
+```
+> *Why this works across kernels:* Building only the two OS-agnostic `*_binary` objects and running `dkms build` preserves your distro's `dkms.conf`, kernel compatibility patches (e.g. Ubuntu 26.04 / Linux `7.0.0-42+`), and Secure Boot MOK signing.
+
+#### Verify Full BAR1 & `N × (N - 1)` P2P Connectivity
+```bash
+nvidia-smi -q | grep -E '^GPU |BAR1 Memory Usage' -A 3
+nvidia-smi topo -p2p r
+nvidia-smi topo -p2p w
+```
+Every GPU should report its full BAR1 size (e.g., `32768 MiB` on RTX 3090/4090/5090) and `OK` across all off-diagonal pairs.
+
+- **Power / Clock Limit Note:** Unloading and reloading `nvidia.ko` resets `nvidia-smi -pl` and `-lgc` caps to stock TDP/boost. If you rely on power/clock limits for multi-GPU PSU headroom, re-apply `nvidia-smi -pm 1`, `-pl`, and `-lgc` immediately after loading the modules (or reboot so your systemd service applies them).
+- **CPU Architecture Note:** `_p2pCapsGetHostSystemStatusOverPcieBar1` approves non-common-switch BAR1 P2P reads on AMD Zen (`RYZEN` / EPYC) and Intel Sapphire Rapids+ (`XEON_SPR`). Older Intel Xeon/Core hosts behind ESXi's virtual `440BX` bridge without a physical PCIe switch may still report `CNS` on P2P reads.
+
+### 5. Verified ESXi 8.0 U3 Benchmark (4× GeForce RTX 3090)
+- **Host:** VMware ESXi `8.0.3 build-25429389`, ASRock Rack `ROMED8-2T/BCM`, AMD EPYC `7R13` (Milan), 4× RTX 3090 across 3 physical NBIO root complexes (`00:01.1`, `80:01.1`, `80:03.1`, `c0:01.1`).
+- **Guest:** Ubuntu 26.04 LTS (`7.0.0-48-generic`), driver `615.71.09-p2p`, `pciPassthru.64bitMMIOSizeGB = "256"`.
+- **Verification:** `12/12` pairs byte-exact PASS (`bad=0`) on `cudaMemcpyPeer`, direct GPU-kernel BAR1 volatile `uint4` writes/reads, 4-GPU AllReduce, and 32K LLM prefill — **0 Xid errors, 0 PCIe AER errors, 0 ESXi AMD-Vi IOMMU faults**.
+- **Measured P2P Bandwidth (32 MB, all 12 pairs):**
+  - **Unidirectional:** `26.25 – 26.37 GB/s` (100% PCIe Gen4 x16 line rate)
+  - **Bidirectional aggregate:** `50.21 – 51.18 GB/s`
+
+---
+
 ## Mixed-generation `libcuda` patch
 
 Set `LIBCUDA` to your installed library, back it up, and run
