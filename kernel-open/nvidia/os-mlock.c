@@ -270,6 +270,18 @@ static void nv_free_page_array(struct page **pages)
     os_free_mem((NvU8 *)pages - NV_PAGE_ARRAY_HEADER_SIZE);
 }
 
+// is_vm_hugetlb_page() was renamed to vma_is_hugetlb() by commit
+// f4e6fe618ad6 ("mm: rename is_vm_hugetlb_page() to vma_is_hugetlb()") in
+// v7.4-rc1.
+static inline bool nv_vma_is_hugetlb(struct vm_area_struct *vma)
+{
+#if defined(NV_VMA_IS_HUGETLB_PRESENT)
+    return vma_is_hugetlb(vma);
+#else
+    return is_vm_hugetlb_page(vma);
+#endif
+}
+
 static NvBool nv_hugetlb_fast_path_eligible(
     struct vm_area_struct *vma,
     unsigned long start,
@@ -283,7 +295,7 @@ static NvBool nv_hugetlb_fast_path_eligible(
     unsigned long hpage_size;
 
     if (!vma || start < vma->vm_start ||
-        !is_vm_hugetlb_page(vma) || page_count == 0)
+        !nv_vma_is_hugetlb(vma) || page_count == 0)
         return NV_FALSE;
 
     if (page_count > ((NvU64)ULONG_MAX / PAGE_SIZE))
