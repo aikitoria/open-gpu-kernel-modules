@@ -157,11 +157,15 @@ static NvU32 ce_aperture(uvm_aperture_t aperture)
                  HWCONST(C5B5, SET_DST_PHYS_MODE, TARGET, LOCAL_FB));
     BUILD_BUG_ON(HWCONST(C5B5, SET_SRC_PHYS_MODE, TARGET, COHERENT_SYSMEM) !=
                  HWCONST(C5B5, SET_DST_PHYS_MODE, TARGET, COHERENT_SYSMEM));
+    BUILD_BUG_ON(HWCONST(C5B5, SET_SRC_PHYS_MODE, TARGET, NONCOHERENT_SYSMEM) !=
+                 HWCONST(C5B5, SET_DST_PHYS_MODE, TARGET, NONCOHERENT_SYSMEM));
 
-    UVM_ASSERT_MSG(aperture == UVM_APERTURE_VID || aperture == UVM_APERTURE_SYS, "aperture 0x%x\n", aperture);
+    UVM_ASSERT_MSG(aperture == UVM_APERTURE_VID || uvm_aperture_is_sys(aperture), "aperture 0x%x\n", aperture);
 
     if (aperture == UVM_APERTURE_SYS)
         return HWCONST(C5B5, SET_SRC_PHYS_MODE, TARGET, COHERENT_SYSMEM);
+    else if (aperture == UVM_APERTURE_SYS_NON_COHERENT)
+        return HWCONST(C5B5, SET_SRC_PHYS_MODE, TARGET, NONCOHERENT_SYSMEM);
     else
         return HWCONST(C5B5, SET_SRC_PHYS_MODE, TARGET, LOCAL_FB);
 }

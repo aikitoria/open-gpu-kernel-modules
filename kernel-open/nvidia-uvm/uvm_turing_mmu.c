@@ -252,6 +252,8 @@ static NvU64 make_pte_turing(uvm_aperture_t aperture, NvU64 address, uvm_prot_t 
     // aperture 2:1
     if (aperture == UVM_APERTURE_SYS)
         aperture_bits = NV_MMU_VER2_PTE_APERTURE_SYSTEM_COHERENT_MEMORY;
+    else if (aperture == UVM_APERTURE_SYS_NON_COHERENT)
+        aperture_bits = NV_MMU_VER2_PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY;
     else if (aperture == UVM_APERTURE_VID)
         aperture_bits = NV_MMU_VER2_PTE_APERTURE_VIDEO_MEMORY;
     else if (uvm_aperture_is_peer(aperture))
@@ -286,7 +288,7 @@ static NvU64 make_pte_turing(uvm_aperture_t aperture, NvU64 address, uvm_prot_t 
         pte_bits |= HWCONST64(_MMU_VER2, PTE, ATOMIC_DISABLE, TRUE);
 
     address >>= NV_MMU_VER2_PTE_ADDRESS_SHIFT;
-    if (aperture == UVM_APERTURE_SYS) {
+    if (uvm_aperture_is_sys(aperture)) {
         // sys address 53:8
         pte_bits |= HWVALUE64(_MMU_VER2, PTE, ADDRESS_SYS, address);
     }
